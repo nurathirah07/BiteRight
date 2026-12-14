@@ -25,6 +25,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 
 import analytics
+import pantry
 from security import (
     MIN_PASSWORD_LENGTH,
     RateLimiter,
@@ -646,6 +647,33 @@ def _timestamp_to_string(value):
     return str(value)
 
 
+def _analyze_for_profile(ingredients_text, user_allergies, user_diets):
+    """Analyse ingredient text against a profile; the dict stored with barcode scans and pantry items."""
+    combined = processor.analyze_ingredients(
+        ingredients_text,
+        user_allergies=user_allergies,
+        user_dietary=user_diets,
+        raw_text=ingredients_text,
+    )
+    if user_allergies or user_diets:
+        detail = build_personalized_analysis_v2(ingredients_text, user_allergies, user_diets, ingredients_text)
+    else:
+        detail = build_general_analysis(ingredients_text)
+
+    risk_level = combined.get('risk_level', 'safe')
+    return {
+        'risk_level': risk_level,
+        'risk_score': combined.get('risk_score', 0),
+        'confidence': combined.get('confidence', 0.7),
+        'alerts': combined.get('alerts', []),
+        'allergens_detected': combined.get('allergens_detected', []),
+        'ingredients': parse_ingredients_input_v2(ingredients_text),
+        'ingredient_details': detail.get('ingredient_details', []),
+        'recommendations': _get_recommendations(risk_level),
+        'detection_method': combined.get('detection_method', 'Random Forest (Primary) + Rule-Based'),
+    }
+
+
 @app.route('/barcode/<barcode_code>', methods=['GET'])
 @require_user
 def lookup_barcode(barcode_code):
@@ -671,36 +699,12 @@ def lookup_barcode(barcode_code):
         if user_id:
             user_doc = db.collection('users').document(user_id).get()
             if user_doc.exists:
-                profile = user_doc.to_dict()
-                user_allergies = profile.get('allergies', [])
-                user_diets = profile.get('dietary_restrictions', profile.get('diets', []))
+                user_allergies, user_diets = pantry.profile_lists(user_doc.to_dict())
 
         ingredients_text = product['ingredients_text']
-        combined = processor.analyze_ingredients(
-            ingredients_text,
-            user_allergies=user_allergies,
-            user_dietary=user_diets,
-            raw_text=ingredients_text,
-        )
-        if user_allergies or user_diets:
-            detail = build_personalized_analysis_v2(ingredients_text, user_allergies, user_diets, ingredients_text)
-        else:
-            detail = build_general_analysis(ingredients_text)
-
-        risk_level = combined.get('risk_level', 'safe')
+        analysis = _analyze_for_profile(ingredients_text, user_allergies, user_diets)
+        risk_level = analysis['risk_level']
         product_name = ' - '.join(part for part in (product['brand'], product['name']) if part)
-
-        analysis = {
-            'risk_level': risk_level,
-            'risk_score': combined.get('risk_score', 0),
-            'confidence': combined.get('confidence', 0.7),
-            'alerts': combined.get('alerts', []),
-            'allergens_detected': combined.get('allergens_detected', []),
-            'ingredients': parse_ingredients_input_v2(ingredients_text),
-            'ingredient_details': detail.get('ingredient_details', []),
-            'recommendations': _get_recommendations(risk_level),
-            'detection_method': combined.get('detection_method', 'Random Forest (Primary) + Rule-Based'),
-        }
 
         result_payload = {
             'found': True,
@@ -729,6 +733,7 @@ def lookup_barcode(barcode_code):
                     'safety_category': result_payload['safety_category'],
                     **analysis,
                     'analysis': analysis,
+                    'profile_fingerprint': pantry.profile_fingerprint(user_allergies, user_diets),
                     'scanned_at': firestore.SERVER_TIMESTAMP,
                 }, merge=True)
             except Exception as pantry_error:
@@ -756,15 +761,46 @@ def lookup_barcode(barcode_code):
 @app.route('/users/<user_id>/pantry', methods=['GET'])
 @require_user
 def get_user_pantry(user_id):
-    """Products saved from barcode lookups, newest first."""
+    """Products saved from barcode lookups, newest first.
+
+    Items checked against an older version of the user's profile are analysed
+    again, so a product saved as safe turns unsafe once the user adds that allergy.
+    """
     try:
+        user_doc = db.collection('users').document(user_id).get()
+        allergies, diets = pantry.profile_lists(user_doc.to_dict() if user_doc.exists else None)
+        fingerprint = pantry.profile_fingerprint(allergies, diets)
+
         items = []
+        rechecked = []
         for item in db.collection('users').document(user_id).collection('pantry').stream():
             data = item.to_dict()
+            try:
+                updates = pantry.refreshed_fields(data, fingerprint, allergies, diets, _analyze_for_profile)
+            except Exception as recheck_error:
+                _log(f"Pantry re-check warning for {item.id}: {recheck_error}")
+                updates = None
+            if updates:
+                updates['safety_category'] = safety_category(updates['verdict'])
+                data.update(updates)
+                rechecked.append((item.reference, updates))
             data['id'] = item.id
             data['scanned_at'] = _timestamp_to_string(data.get('scanned_at'))
+            if 'rechecked_at' in data:
+                data['rechecked_at'] = _timestamp_to_string(data['rechecked_at'])
             data['safety_category'] = safety_category(data.get('safety_category') or data.get('risk_level'))
             items.append(data)
+
+        if rechecked:
+            # Save the new verdicts so each item is only re-analysed once per profile change.
+            try:
+                batch = _ChunkedBatch()
+                for ref, updates in rechecked:
+                    batch.set(ref, {**updates, 'rechecked_at': firestore.SERVER_TIMESTAMP}, merge=True)
+                batch.commit()
+            except Exception as save_error:
+                _log(f"Pantry re-check save warning: {save_error}")
+
         items.sort(key=lambda d: d.get('scanned_at', ''), reverse=True)
         return jsonify(items), 200
     except Exception as e:
@@ -1023,8 +1059,8 @@ class _ChunkedBatch:
         self._batch = db.batch()
         self._count = 0
 
-    def set(self, ref, data):
-        self._batch.set(ref, data)
+    def set(self, ref, data, merge=False):
+        self._batch.set(ref, data, merge=merge)
         self._count += 1
         if self._count >= FIRESTORE_BATCH_LIMIT:
             self.commit()
